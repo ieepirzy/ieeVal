@@ -61,7 +61,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
+import tempfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -410,10 +413,16 @@ def write_run(
     :class:`RunArtifactExistsError` if the run directory already exists --
     this function never mutates a prior run's directory in place.
 
+    The four files are written to a temporary sibling directory first and
+    published via a single atomic rename, so a crash mid-write never leaves
+    a half-written directory occupying ``run_id`` -- the failed attempt is
+    an orphaned temp directory, and the same run_id can simply be retried.
+
     Returns the run directory path.
     """
     manifest.validate()
-    run_dir = Path(root) / manifest.run_id
+    root = Path(root)
+    run_dir = root / manifest.run_id
     if run_dir.exists():
         raise RunArtifactExistsError(
             f"run artifact directory already exists and is immutable: {run_dir}. "
@@ -421,12 +430,23 @@ def write_run(
             "this configuration) instead of overwriting it."
         )
 
-    run_dir.mkdir(parents=True)
-
-    _write_json(run_dir / MANIFEST_FILENAME, manifest.to_dict())
-    _write_json(run_dir / METRICS_FILENAME, dict(metrics) if metrics is not None else {})
-    _write_jsonl(run_dir / RANKINGS_FILENAME, rankings)
-    _write_jsonl(run_dir / ERRORS_FILENAME, errors)
+    root.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{manifest.run_id}.tmp-", dir=root))
+    try:
+        _write_json(tmp_dir / MANIFEST_FILENAME, manifest.to_dict())
+        _write_json(tmp_dir / METRICS_FILENAME, dict(metrics) if metrics is not None else {})
+        _write_jsonl(tmp_dir / RANKINGS_FILENAME, rankings)
+        _write_jsonl(tmp_dir / ERRORS_FILENAME, errors)
+        os.rename(tmp_dir, run_dir)
+    except OSError:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if run_dir.exists():
+            raise RunArtifactExistsError(
+                f"run artifact directory already exists and is immutable: {run_dir}. "
+                "Emit a new run (with parent_run_id set to this run's id if it repeats "
+                "this configuration) instead of overwriting it."
+            ) from None
+        raise
 
     return run_dir
 

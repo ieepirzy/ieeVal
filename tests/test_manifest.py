@@ -92,6 +92,39 @@ def test_write_run_never_mutates_an_existing_run_directory(tmp_path):
         write_run(tmp_path, manifest)
 
 
+def test_write_run_leaves_no_trace_after_a_mid_write_crash(tmp_path, monkeypatch):
+    import ieeval.manifest as manifest_module
+
+    manifest = _toy_manifest()
+    run_dir = tmp_path / manifest.run_id
+
+    original_write_jsonl = manifest_module._write_jsonl
+    calls = {"count": 0}
+
+    def flaky_write_jsonl(path, rows):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise OSError("simulated crash mid-write")
+        return original_write_jsonl(path, rows)
+
+    monkeypatch.setattr(manifest_module, "_write_jsonl", flaky_write_jsonl)
+
+    with pytest.raises(OSError):
+        write_run(tmp_path, manifest)
+
+    # A crash mid-write must not leave a completed-looking directory behind:
+    # the real run_id path shouldn't exist, only an orphaned temp dir might.
+    assert not run_dir.exists()
+    assert not any(tmp_path.glob(f".{manifest.run_id}.tmp-*"))
+
+    monkeypatch.setattr(manifest_module, "_write_jsonl", original_write_jsonl)
+
+    # The same run_id can simply be retried once the crash is over.
+    write_run(tmp_path, manifest)
+    assert run_dir.exists()
+    assert (run_dir / RANKINGS_FILENAME).exists()
+
+
 def test_write_run_with_explicit_lineage_produces_a_sibling_directory(tmp_path):
     first = _toy_manifest()
     first_dir = write_run(tmp_path, first)
